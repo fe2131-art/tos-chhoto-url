@@ -1,0 +1,137 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Chhoto URL: self-hosted URL shortener (Rust + Actix-web,
+    # embedded SQLite), packaged unmodified from the official
+    # sintan1729/chhoto-url Docker Hub image, version-pinned to
+    # the 7.11.14-alpine tag for amd64 and arm64 (verified from
+    # the Docker Hub tag API 2026-12-17; manifest digest
+    # sha256:6a2c4ff5ef44fbfebc1e772cf4682f4415bf633c625b84c077aa
+    # 1b256084c392), not latest. The alpine variant (about 10 MB)
+    # is chosen over the scratch variant because the scratch
+    # image has no shell and no wget, so no in-container
+    # healthcheck would be possible. Chhoto URL is MIT licensed
+    # (see upstream-LICENSE.txt) and the Chhoto URL name is a
+    # trademark of its owner (see the .lang, disclosed in all 26
+    # languages). One container, one published port: only the
+    # web UI (4567 inside the container) is published, at
+    # <NAS>:19507. The health server (1729 inside the container,
+    # bound to 127.0.0.1) is NOT published. No external database
+    # is used: links live in a single SQLite file (see below).
+    image: sintan1729/chhoto-url:7.11.14-alpine
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # The TOS data folder is mounted at /data and holds
+    # everything that must persist: urls.sqlite (the link
+    # database), backups/ (automatic SQLite backups, kept next
+    # to the database file by the application) and
+    # admin-password.txt (the generated admin password, see
+    # below). The application binary (/app/chhoto-url) and the
+    # frontend (/app/frontend) are read-only in the image, so no
+    # copy of the app tree is needed; only /data is writable.
+    # BACK UP the data folder and keep it private: anyone who
+    # can read it can read every link and the admin password.
+    # Deleting the app data folder deletes all links.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+    # Web UI only (4567 inside the container) at <NAS>:19507.
+    # There is a single admin password and no username and no
+    # user accounts: whoever has the password can see, create
+    # and delete every link. The password is generated on first
+    # start (see below); until you read it from
+    # admin-password.txt in the app data folder you cannot log
+    # in, and nobody else can either. Traffic is plain
+    # unencrypted HTTP, so use it only on a trusted LAN and
+    # never expose it to the internet (see the .lang, disclosed
+    # in all 26 languages). This is the only published port.
+    ports:
+      - "19507:4567"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - no_proxy=127.0.0.1,localhost
+      - CHHOTO_DB_URL=/data/urls.sqlite
+      - CHHOTO_LISTEN_ADDRESS=0.0.0.0
+      - CHHOTO_LISTEN_PORT=4567
+      - CHHOTO_HEALTH_PORT=1729
+      # WAL mode is recommended by the upstream documentation;
+      # it is safe here because a whole directory (/data) is
+      # mounted, not a single file.
+      - CHHOTO_SQLITE_USE_WAL_MODE=True
+      # Refuse to start without authentication: if no password
+      # (and no OIDC) is configured, the server exits instead of
+      # serving an open instance. No OIDC is configured in this
+      # package, and no API key is packaged; API access uses the
+      # password-login session cookie only.
+      - CHHOTO_EXIT_ON_NO_AUTH=True
+      # NOTE: CHHOTO_PASSWORD is deliberately NOT set here. The
+      # entrypoint below generates it on first start and exports
+      # it to the binary, so no credential ever appears in this
+      # file. CHHOTO_SITE_URL is deliberately left unset: short
+      # links then use the host the browser asked for.
+    # user: "1000:1000" is DELIBERATE (V1 remediation) and is
+    # endorsed by the upstream compose file ("user: 1000:1000
+    # should work, mount the directory with the DB and adjust
+    # CHHOTO_DB_URL"). The image is a single static binary plus
+    # static frontend files; it needs no root-only operation.
+    # All writable paths live under /data (see above). No
+    # privileged mode, host networking or device access is
+    # needed. This non-root user is disclosed in the .lang in
+    # all 26 languages and in the submission Remarks.
+    user: "1000:1000"
+    # No credential is packaged. On first start a random
+    # 48-character hexadecimal password is generated into
+    # admin-password.txt in the TOS data folder (mode 600, never
+    # printed to the container log) and exported as
+    # CHHOTO_PASSWORD to the binary; on later starts the stored
+    # password is re-read, so restarting never locks the admin
+    # out. Deleting admin-password.txt generates a new random
+    # password on the next start (the old password then stops
+    # working). Keep admin-password.txt safe: anyone who can
+    # read it can log in as admin and delete every link.
+    # Password handling note: the upstream server also accepts
+    # an Argon2 hash as CHHOTO_PASSWORD
+    # (CHHOTO_PASSWORD_HASH_ALGORITHM=Argon2), but the alpine
+    # image ships no argon2 tool to compute one at first start,
+    # and the admin must be able to read the plaintext password
+    # to sign in through the web UI. The plaintext is therefore
+    # kept in exactly one place, admin-password.txt (mode 600)
+    # in the TOS data folder, following the pipeline's own
+    # precedent (activemq admin-credentials.txt, servas .env,
+    # filegator admin-password.txt). It appears in no packaged
+    # file and is never logged.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        DATA=/data
+        mkdir -p "$$DATA"
+        PW=$$(cat "$$DATA/admin-password.txt" 2>/dev/null | head -n 1 | tr -d ' \t\r\n')
+        case "$$PW" in
+          *[!0-9a-f]*|'') PW="" ;;
+        esac
+        if [ "$${#PW}" -ne 48 ]; then
+          PW=$$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          umask 077
+          printf '%s\n' "$$PW" > "$$DATA/admin-password.txt"
+          chmod 600 "$$DATA/admin-password.txt"
+        fi
+        export CHHOTO_PASSWORD="$$PW"
+        unset PW
+        exec /app/chhoto-url
+    healthcheck:
+      # The upstream compose file's own probe, against the
+      # dedicated health server on 127.0.0.1:1729 (/healthz).
+      # Alpine ships busybox wget. Proxy variables are removed
+      # so they cannot divert the probe.
+      test: ["CMD-SHELL", "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; wget -qO- http://127.0.0.1:1729/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 19507
+    protocol: http
