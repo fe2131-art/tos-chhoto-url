@@ -100,24 +100,51 @@ services:
     # precedent (activemq admin-credentials.txt, servas .env,
     # filegator admin-password.txt). It appears in no packaged
     # file and is never logged.
+    # Fallback (7.11.14-2): the entrypoint probes whether the
+    # TOS data folder (/data) is writable at every start. If
+    # it is not (e.g. the installer created it root-owned and
+    # read-only for uid 1000), the password file and the
+    # SQLite database are kept in a container-local live
+    # directory (/tmp/chhoto-url-live/data) instead, so the
+    # service still starts. In that degraded mode links and
+    # the password survive only while the container exists;
+    # recreating the container loses them. Any readable data
+    # already in /data is copied into the live directory first.
+    # This fallback never runs as root and never writes to the
+    # application tree; it only changes where the two writable
+    # files live. See the submission Remarks for the same
+    # disclosure.
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -e
         DATA=/data
-        mkdir -p "$$DATA"
-        PW=$$(cat "$$DATA/admin-password.txt" 2>/dev/null | head -n 1 | tr -d ' \t\r\n')
+        LIVE=/tmp/chhoto-url-live/data
+        if touch "$$DATA/.chhoto-write-probe" 2>/dev/null; then
+          rm -f "$$DATA/.chhoto-write-probe"
+          BASE="$$DATA"
+        else
+          BASE="$$LIVE"
+          mkdir -p "$$BASE"
+          for f in urls.sqlite urls.sqlite-wal urls.sqlite-shm admin-password.txt; do
+            [ -r "$$DATA/$$f" ] && cp -a "$$DATA/$$f" "$$BASE/$$f" 2>/dev/null || true
+          done
+          [ -d "$$DATA/backups" ] && cp -a "$$DATA/backups" "$$BASE/backups" 2>/dev/null || true
+          chmod -R u+w "$$BASE"
+        fi
+        PW=$$(cat "$$BASE/admin-password.txt" 2>/dev/null | head -n 1 | tr -d ' \t\r\n')
         case "$$PW" in
           *[!0-9a-f]*|'') PW="" ;;
         esac
         if [ "$${#PW}" -ne 48 ]; then
           PW=$$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
           umask 077
-          printf '%s\n' "$$PW" > "$$DATA/admin-password.txt"
-          chmod 600 "$$DATA/admin-password.txt"
+          printf '%s\n' "$$PW" > "$$BASE/admin-password.txt"
+          chmod 600 "$$BASE/admin-password.txt"
         fi
         export CHHOTO_PASSWORD="$$PW"
+        export CHHOTO_DB_URL="$$BASE/urls.sqlite"
         unset PW
         exec /app/chhoto-url
     healthcheck:
